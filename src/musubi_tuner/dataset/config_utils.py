@@ -35,6 +35,7 @@ class BaseDatasetParams:
     cache_directory: Optional[str] = None
     debug_dataset: bool = False
     architecture: str = "no_default"  # short style like "hv" or "wan"
+    dataset_type: str = "train"  # "train" or "validation"
 
 
 @dataclass
@@ -110,6 +111,7 @@ class ConfigSanitizer:
         "resolution": functools.partial(__validate_and_convert_scalar_or_twodim.__func__, int),
         "enable_bucket": bool,
         "bucket_no_upscale": bool,
+        "dataset_type": str,  # "train" or "validation"
     }
     IMAGE_DATASET_DISTINCT_SCHEMA = {
         "image_directory": str,
@@ -270,7 +272,11 @@ def generate_dataset_group_by_blueprint(
         else:
             dataset_klass = VideoDataset
 
-        dataset = dataset_klass(**asdict(dataset_blueprint.params))
+        # Convert params to dict and remove dataset_type as it's not a parameter for ImageDataset/VideoDataset
+        params_dict = asdict(dataset_blueprint.params)
+        params_dict.pop('dataset_type', None)  # Remove dataset_type if present
+
+        dataset = dataset_klass(**params_dict)
         datasets.append(dataset)
 
     # assertion
@@ -376,6 +382,27 @@ def load_user_config(file: str) -> dict:
         raise ValueError(f"not supported config file format / 対応していない設定ファイルの形式です: {file}")
 
     return config
+
+
+def filter_datasets_by_type(datasets, dataset_type='train'):
+    """
+    Filter datasets by dataset_type field
+
+    Args:
+        datasets: List of dataset configurations
+        dataset_type: 'train' or 'validation'
+
+    Returns:
+        List of datasets matching the specified type
+    """
+    filtered = []
+    for dataset in datasets:
+        # Default to 'train' if dataset_type not specified (backward compatibility)
+        ds_type = dataset.get('dataset_type', 'train')
+        if ds_type == dataset_type:
+            filtered.append(dataset)
+
+    return filtered
 
 
 # for config test

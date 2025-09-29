@@ -373,6 +373,43 @@ def should_sample_images(args, steps, epoch=None):
     return True
 
 
+def should_run_validation(args, steps, epoch=None, is_final=False):
+    """
+    Determine if validation should run based on configured frequency
+
+    Args:
+        args: Training arguments
+        steps: Current training step
+        epoch: Current epoch (0-based)
+        is_final: True if this is the final validation call
+
+    Returns:
+        bool: True if validation should run
+    """
+    # If validate_at_end_only is set, only run on final validation
+    if args.validate_at_end_only:
+        return is_final
+
+    # If this is the final call, only run if we haven't already validated this epoch
+    if is_final:
+        # Don't run final validation if we already validated this epoch
+        if args.validate_every_n_epochs > 0 and epoch is not None:
+            already_validated_this_epoch = (epoch + 1) % args.validate_every_n_epochs == 0
+            return not already_validated_this_epoch
+        return True
+
+    # Step-based validation takes priority over epoch-based
+    if args.validate_every_n_steps is not None and steps > 0:
+        return steps % args.validate_every_n_steps == 0
+
+    # Epoch-based validation
+    if args.validate_every_n_epochs > 0 and epoch is not None:
+        # Run validation at the end of specified epochs (1-based counting)
+        return (epoch + 1) % args.validate_every_n_epochs == 0
+
+    return False
+
+
 class NetworkTrainer:
     def __init__(self):
         self.blocks_to_swap = None
@@ -1620,6 +1657,119 @@ class NetworkTrainer:
 
     # endregion model specific
 
+    def run_validation(self, accelerator, val_dataloader, transformer, network, epoch, global_step, training_loss_recorder, args):
+        """
+        Run validation loop and log metrics to TensorBoard
+
+        Args:
+            accelerator: Accelerator instance
+            val_dataloader: Validation DataLoader
+            transformer: DiT model
+            network: LoRA network
+            epoch: Current epoch number
+            global_step: Current global step
+            training_loss_recorder: Training loss recorder for comparison
+            args: Training arguments
+
+        Returns:
+            Average validation loss
+        """
+        if val_dataloader is None:
+            return None
+
+        logger.info(f"Running validation at epoch {epoch + 1}")
+
+        # Set models to evaluation mode
+        transformer.eval()
+        network.eval()
+
+        val_losses = []
+
+        try:
+            with torch.no_grad():
+                # Create progress bar for validation
+                progress_bar = tqdm(val_dataloader, desc=f"Validation Epoch {epoch + 1}", leave=False)
+                for batch_idx, batch in enumerate(progress_bar):
+
+                    # Use the same loss computation as training
+                    # Note: batch is automatically moved to device by accelerator.prepare()
+                    latents = batch["latents"]
+                    latents = self.scale_shift_latents(latents)
+
+                    # Sample noise
+                    noise = torch.randn_like(latents)
+
+                    # Create noise scheduler (same as in training)
+                    noise_scheduler = FlowMatchDiscreteScheduler(shift=args.discrete_flow_shift, reverse=True, solver="euler")
+
+                    noisy_model_input, timesteps = self.get_noisy_model_input_and_timesteps(
+                        args, noise, latents, batch["timesteps"], noise_scheduler, accelerator.device, transformer.dtype
+                    )
+
+                    # Forward pass
+                    # Use float32 for validation to avoid Float8 arithmetic errors
+                    validation_dtype = torch.float32
+                    model_pred, target = self.call_dit(
+                        args, accelerator, transformer, latents, batch, noise, noisy_model_input, timesteps, validation_dtype
+                    )
+
+                    # Compute loss (same as training)
+                    # Convert both to validation_dtype for consistent computation
+                    loss = torch.nn.functional.mse_loss(model_pred.to(validation_dtype), target.to(validation_dtype), reduction="mean")
+                    val_losses.append(loss.item())
+
+                    # Update progress bar with current loss
+                    current_avg_loss = sum(val_losses) / len(val_losses)
+                    progress_bar.set_postfix({"loss": f"{current_avg_loss:.6f}"})
+
+                    # Clear cache after every validation batch to prevent memory buildup from model swapping
+                    if hasattr(torch.cuda, 'empty_cache'):
+                        torch.cuda.empty_cache()
+                    # Additional cleanup for heavy memory operations
+                    if hasattr(torch.backends.cuda, 'cufft_plan_cache'):
+                        torch.backends.cuda.cufft_plan_cache.clear()
+                    import gc
+                    gc.collect()
+
+        except Exception as e:
+            logger.error(f"Validation failed: {e}")
+            # Set models back to training mode before re-raising
+            transformer.train()
+            network.train()
+            raise
+
+        if not val_losses:
+            logger.warning("No validation samples processed")
+            transformer.train()
+            network.train()
+            return None
+
+        # Calculate validation metrics
+        avg_val_loss = sum(val_losses) / len(val_losses)
+        val_loss_std = torch.tensor(val_losses).std().item() if len(val_losses) > 1 else 0.0
+
+        # Get current training loss for comparison
+        current_train_loss = training_loss_recorder.moving_average if training_loss_recorder else 0.0
+        train_val_ratio = current_train_loss / avg_val_loss if avg_val_loss > 0 else 1.0
+
+        # Log validation metrics to TensorBoard
+        logs = {
+            "loss/validation": avg_val_loss,
+            "loss/train_vs_val_ratio": train_val_ratio,
+            "validation/num_samples": len(val_losses),
+            "validation/loss_std": val_loss_std,
+        }
+
+        accelerator.log(logs, step=global_step)
+
+        logger.info(f"Validation complete: avg_loss={avg_val_loss:.6f}, std={val_loss_std:.6f}, train/val_ratio={train_val_ratio:.3f} ({len(val_losses)} samples)")
+
+        # Set models back to training mode
+        transformer.train()
+        network.train()
+
+        return avg_val_loss
+
     def train(self, args):
         # check required arguments
         if args.dataset_config is None:
@@ -1659,15 +1809,48 @@ class NetworkTrainer:
         logger.info(f"Load dataset config from {args.dataset_config}")
         user_config = config_utils.load_user_config(args.dataset_config)
         blueprint = blueprint_generator.generate(user_config, args, architecture=self.architecture)
-        train_dataset_group = config_utils.generate_dataset_group_by_blueprint(
-            blueprint.dataset_group, training=True, num_timestep_buckets=self.num_timestep_buckets
-        )
+
+        # Filter datasets by type
+        from musubi_tuner.dataset.config_utils import DatasetGroupBlueprint
+
+        # Filter training datasets (default to 'train' if dataset_type not specified)
+        train_dataset_blueprints = [
+            ds for ds in blueprint.dataset_group.datasets
+            if ds.params.dataset_type == 'train'
+        ]
+
+        if train_dataset_blueprints:
+            train_dataset_group_blueprint = DatasetGroupBlueprint(train_dataset_blueprints)
+            train_dataset_group = config_utils.generate_dataset_group_by_blueprint(
+                train_dataset_group_blueprint, training=True, num_timestep_buckets=self.num_timestep_buckets
+            )
+        else:
+            raise ValueError(
+                "No training datasets found in config. Please ensure datasets have dataset_type='train' or no dataset_type specified."
+            )
 
         if train_dataset_group.num_train_items == 0:
             raise ValueError(
                 "No training items found in the dataset. Please ensure that the latent/Text Encoder cache has been created beforehand."
                 " / データセットに学習データがありません。latent/Text Encoderキャッシュを事前に作成したか確認してください"
             )
+
+        # Create validation dataset group if validation datasets exist
+        val_dataset_blueprints = [
+            ds for ds in blueprint.dataset_group.datasets
+            if ds.params.dataset_type == 'validation'
+        ]
+        val_dataset_group = None
+        if val_dataset_blueprints:
+            val_dataset_group_blueprint = DatasetGroupBlueprint(val_dataset_blueprints)
+            # Create validation dataset with training=True so batch_manager is initialized
+            # The datasets won't shuffle because we'll use a different sampler for validation
+            val_dataset_group = config_utils.generate_dataset_group_by_blueprint(
+                val_dataset_group_blueprint, training=True, num_timestep_buckets=self.num_timestep_buckets
+            )
+            logger.info(f"Validation dataset created with {val_dataset_group.num_train_items} items")
+        else:
+            logger.info("No validation datasets found in config")
 
         current_epoch = Value("i", 0)
         current_step = Value("i", 0)
@@ -1835,6 +2018,26 @@ class NetworkTrainer:
             persistent_workers=args.persistent_data_loader_workers,
         )
 
+        # Create validation DataLoader if validation datasets exist
+        val_dataloader = None
+        if val_dataset_group is not None:
+            # Use minimal workers for validation to avoid memory issues during model swapping
+            val_workers = getattr(args, 'validation_workers', 0)
+
+            # Create validation-specific collator
+            val_ds_for_collator = val_dataset_group if val_workers == 0 else None
+            val_collator = collator_class(current_epoch, current_step, val_ds_for_collator)
+
+            val_dataloader = torch.utils.data.DataLoader(
+                val_dataset_group,
+                batch_size=1,
+                shuffle=False,  # No shuffling for validation
+                collate_fn=val_collator,
+                num_workers=val_workers,
+                persistent_workers=False,  # Disable persistent workers for validation to save memory
+            )
+            logger.info(f"Validation DataLoader created with {len(val_dataloader)} batches, {val_workers} workers")
+
         # calculate max_train_steps
         if args.max_train_epochs is not None:
             args.max_train_steps = args.max_train_epochs * math.ceil(
@@ -1881,7 +2084,15 @@ class NetworkTrainer:
         else:
             transformer = accelerator.prepare(transformer)
 
-        network, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(network, optimizer, train_dataloader, lr_scheduler)
+        # Prepare training components and validation dataloader if it exists
+        if val_dataloader is not None:
+            network, optimizer, train_dataloader, lr_scheduler, val_dataloader = accelerator.prepare(
+                network, optimizer, train_dataloader, lr_scheduler, val_dataloader
+            )
+        else:
+            network, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
+                network, optimizer, train_dataloader, lr_scheduler
+            )
         training_model = network
 
         if args.gradient_checkpointing:
@@ -2055,6 +2266,7 @@ class NetworkTrainer:
         noise_scheduler = FlowMatchDiscreteScheduler(shift=args.discrete_flow_shift, reverse=True, solver="euler")
 
         loss_recorder = train_utils.LossRecorder()
+        self.loss_recorder = loss_recorder  # Expose as instance variable for external access
         del train_dataset_group
 
         # function for saving/removing
@@ -2195,14 +2407,22 @@ class NetworkTrainer:
                     progress_bar.update(1)
                     global_step += 1
 
-                    # to avoid calling optimizer_eval_fn() too frequently, we call it only when we need to sample images or save the model
+                    # to avoid calling optimizer_eval_fn() too frequently, we call it only when we need to sample images, save the model, or run validation
                     should_sampling = should_sample_images(args, global_step, epoch=None)
                     should_saving = args.save_every_n_steps is not None and global_step % args.save_every_n_steps == 0
+                    should_validating = val_dataloader is not None and should_run_validation(args, global_step, epoch=None)
 
-                    if should_sampling or should_saving:
+                    if should_sampling or should_saving or should_validating:
                         optimizer_eval_fn()
                         if should_sampling:
                             self.sample_images(accelerator, args, None, global_step, vae, transformer, sample_parameters, dit_dtype)
+
+                        if should_validating:
+                            try:
+                                self.run_validation(accelerator, val_dataloader, transformer, network, epoch, global_step, loss_recorder, args)
+                            except Exception as e:
+                                logger.error(f"Step validation failed at step {global_step}: {e}")
+                                raise RuntimeError(f"Training halted due to step validation failure: {e}") from e
 
                         if should_saving:
                             accelerator.wait_for_everyone()
@@ -2241,6 +2461,18 @@ class NetworkTrainer:
                 logs = {"loss/epoch": loss_recorder.moving_average}
                 accelerator.log(logs, step=epoch + 1)
 
+            # Run validation based on configured frequency
+            if val_dataloader is not None and should_run_validation(args, global_step, epoch):
+                optimizer_eval_fn()  # Set to eval mode for validation
+                try:
+                    self.run_validation(accelerator, val_dataloader, transformer, network, epoch, global_step, loss_recorder, args)
+                except Exception as e:
+                    optimizer_train_fn()  # Set back to train mode before raising
+                    logger.error(f"Validation failed at epoch {epoch + 1}: {e}")
+                    raise RuntimeError(f"Training halted due to validation failure: {e}") from e
+                else:
+                    optimizer_train_fn()  # Set back to train mode on success
+
             accelerator.wait_for_everyone()
 
             # save model at the end of epoch if needed
@@ -2272,6 +2504,15 @@ class NetworkTrainer:
 
         accelerator.end_training()
         optimizer_eval_fn()
+
+        # Run final validation if configured
+        if val_dataloader is not None and should_run_validation(args, global_step, epoch=num_train_epochs-1, is_final=True):
+            try:
+                logger.info("Running final validation...")
+                self.run_validation(accelerator, val_dataloader, transformer, network, num_train_epochs-1, global_step, loss_recorder, args)
+            except Exception as e:
+                logger.error(f"Final validation failed: {e}")
+                # Don't halt training at the very end, just log the error
 
         if is_main_process and (args.save_state or args.save_state_on_train_end):
             train_utils.save_state_on_train_end(args, accelerator)
@@ -2468,6 +2709,31 @@ def setup_parser_common() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="file for prompts to generate sample images / 学習中モデルのサンプル出力用プロンプトのファイル",
+    )
+
+    # validation frequency settings
+    parser.add_argument(
+        "--validate_every_n_epochs",
+        type=int,
+        default=1,
+        help="run validation every N epochs. Set to 0 to disable epoch-based validation / 指定エポックごとにバリデーションを実行する。0に設定するとエポックベースのバリデーションを無効にする",
+    )
+    parser.add_argument(
+        "--validate_every_n_steps",
+        type=int,
+        default=None,
+        help="run validation every N training steps / 指定ステップごとにバリデーションを実行する",
+    )
+    parser.add_argument(
+        "--validate_at_end_only",
+        action="store_true",
+        help="only run validation at the end of training / 学習終了時のみバリデーションを実行する",
+    )
+    parser.add_argument(
+        "--validation_workers",
+        type=int,
+        default=0,
+        help="number of workers for validation dataloader (default: 0 to avoid memory issues) / バリデーション用データローダーのワーカー数",
     )
 
     # optimizer and lr scheduler settings
